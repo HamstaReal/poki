@@ -43,7 +43,12 @@ enum LocalChatPick {
     private static let key = "local.chat.model"
 
     @MainActor static var current: LocalModel? {
-        guard let id = UserDefaults.standard.string(forKey: key) else { return nil }
+        // A sideloaded build gets no launch arguments, so the fork defaults to the on-device
+        // model; the first task downloads it. Store "off" to fall back to a hosted account.
+        guard let id = UserDefaults.standard.string(forKey: key) else {
+            return .downloaded(LocalChatModel.Choice.all[0].id)
+        }
+        if id == "off" { return nil }
         if id == "apple" { return .apple }
         guard let choice = LocalChatModel.Choice.all.first(where: { $0.id == id }) else { return nil }
         return .downloaded(choice.id)
