@@ -132,8 +132,7 @@ targets:
         ITSAppUsesNonExemptEncryption: false
     entitlements:
       path: Poki/Poki.entitlements
-      properties:
-        com.apple.security.application-groups: [$(POKI_APP_GROUP)]
+      properties: {}
     dependencies:
       - target: PokiWidgets
       - package: PokiCore
@@ -225,8 +224,7 @@ targets:
         UIAppFonts: [AlloText-Regular.ttf, AlloText-Medium.ttf, AlloText-SemiBold.ttf, AlloText-Bold.ttf, AlloText-ExtraBold.ttf, AlloRounded-Medium.ttf, AlloRounded-SemiBold.ttf, AlloRounded-Bold.ttf, AlloRounded-ExtraBold.ttf, AlloRounded-Black.ttf]
     entitlements:
       path: PokiWidgets/PokiWidgets.entitlements
-      properties:
-        com.apple.security.application-groups: [$(POKI_APP_GROUP)]
+      properties: {}
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(POKI_BUNDLE_ID).widgets
