@@ -5,7 +5,7 @@ import PokiCore
 
 /// One entry in the local conversation. Append-only, like `AnthropicClient.history`, but typed
 /// because the JSON envelope protocol needs to tell the last `look` from everything else.
-enum LocalTurn {
+enum LocalTurn: Equatable {
     case owner(String)
     case model(String)
     case toolResult(call: String, name: String, text: String, jpeg: Data?)
@@ -15,11 +15,11 @@ enum LocalTurn {
         switch self {
         case .owner(let text), .model(let text):
             return text.count / 4 + 8
-        case .toolResult(_, _, let text, let jpeg):
+        case .toolResult(_, _, let text, _):
             let lines = text.reduce(into: 0) { count, character in
                 if character == "\n" { count += 1 }
             }
-            return text.count / 4 + lines + (jpeg == nil ? 0 : 800)
+            return text.count / 4 + lines + 8
         }
     }
 
@@ -83,6 +83,9 @@ final class LocalModelClient: ModelClient {
     private var instructions: String?
     private var turns: [LocalTurn] = []
     private var tools: [ToolSpec] = []
+    /// Rough size of what the live `ChatSession` has been told, so the context can be reset
+    /// before the model refuses the prompt.
+    private var sessionTokens = 0
 
     /// One conversation's identity, so the chat starts a new client when the pick changes.
     var signature: String { "local/" + model.choice.id }
@@ -98,8 +101,10 @@ final class LocalModelClient: ModelClient {
     }
 
     func answer(_ call: ToolCall, _ result: PokiCore.ToolAnswer) {
+        // The screenshot is not rendered into the prompt (text-only phase), so do not hold
+        // hundreds of kilobytes of JPEG per step in memory.
         turns.append(.toolResult(call: call.id, name: call.name,
-                                 text: result.text, jpeg: result.jpeg))
+                                 text: result.text, jpeg: nil))
     }
 
     func forgetUnansweredQuestion() {
@@ -122,24 +127,54 @@ final class LocalModelClient: ModelClient {
         // Trim before rendering: the element tree is the only unbounded part.
         turns = LocalChatModel.trimmed(turns, context: model.choice.context)
 
-        let prompt = try render(instructions: instructions, tools: tools)
-        let session = try makeSession(container)
+        var reseed = session == nil
+        let pending = turns.reduce(0) { $0 + $1.estimatedTokens }
+        if session != nil, sessionTokens + pending > model.choice.context - 768 {
+            // The session's own history cannot be trimmed, so start a new one and replay the
+            // trimmed transcript. Without this, a long task dies on context overflow.
+            session = nil
+            sessionTokens = 0
+            reseed = true
+        }
 
-        let reply: String
+        let session = makeSession(container)
+        var prompt = buildPrompt(tools: tools, transcript: reseed)
+        var reply = try await respond(session, to: prompt)
+        sessionTokens += prompt.count / 4 + reply.count / 4
+
+        var turn = envelope(reply)
+        if turn == nil {
+            // A small model that missed the envelope gets one correction before we give up.
+            let correction = """
+            Your last reply was not one JSON object. Reply with exactly one object and nothing else:
+            {"tool":"<name>","args":{...}} or {"answer":"<text>"}
+            """
+            let second = try await respond(session, to: correction)
+            sessionTokens += correction.count / 4 + second.count / 4
+            reply = second
+            turn = envelope(second)
+            if turn == nil {
+                turn = ModelTurn(texts: [second.trimmingCharacters(in: .whitespacesAndNewlines)],
+                                 calls: [], ending: .done)
+            }
+        }
+
+        turns.append(.model(reply))
+        return turn ?? ModelTurn(texts: [reply], calls: [], ending: .done)
+    }
+
+    private func respond(_ session: ChatSession, to prompt: String) async throws -> String {
         do {
-            reply = try await session.respond(to: prompt)
+            return try await session.respond(to: prompt)
         } catch {
             throw ModelFailure(errorDescription:
                 "The model on this iPhone stopped: \(error.localizedDescription)")
         }
-
-        turns.append(.model(reply))
-        return parse(reply)
     }
 
     // MARK: Prompt
 
-    private func makeSession(_ container: ModelContainer) throws -> ChatSession {
+    private func makeSession(_ container: ModelContainer) -> ChatSession {
         if let session { return session }
         // A fresh session per conversation, no MLX-side tools: the envelope is the protocol.
         // The instructions live in the session, not in every prompt, so the KV cache prefix
@@ -149,36 +184,41 @@ final class LocalModelClient: ModelClient {
         return made
     }
 
-    private func render(instructions: String, tools: [ToolSpec]) throws -> String {
-        // The session already holds `instructions`; repeat only the tool list and the new turn.
-        var text = """
-        Tools available now:
-        """
+    /// The tool list every turn, then either the newest turn (the normal case, so the cached
+    /// prefix is reused) or the whole trimmed transcript (after a context reset).
+    private func buildPrompt(tools: [ToolSpec], transcript: Bool) -> String {
+        var text = "Tools available now:"
         for tool in tools {
             let schema = (try? JSONSerialization.data(withJSONObject: tool.schema))
                 .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
             text += "\n- \(tool.name): \(tool.description)\n  arguments: \(schema)"
         }
-        // Only what the model has not seen yet: the session holds the rest.
-        let fresh = turns.suffix(1).map(\.rendered).joined(separator: "\n")
-        return text + "\n\n" + fresh
+        if transcript {
+            text += "\n\nConversation so far:\n"
+                + turns.map(\.rendered).joined(separator: "\n")
+                + "\n\nAnswer with the next single JSON object."
+        } else {
+            text += "\n\n" + (turns.last?.rendered ?? "OWNER: (continue)")
+        }
+        return text
     }
 
     // MARK: Parsing
 
-    /// Reads the envelope, repairing the shapes small models actually emit.
-    private func parse(_ reply: String) -> ModelTurn {
+    /// The envelope, or nil when the reply was not one. Accepts the aliases small models drift to.
+    private func envelope(_ reply: String) -> ModelTurn? {
         let cleaned = reply
             .replacingOccurrences(of: "```json", with: "")
             .replacingOccurrences(of: "```", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
-        guard let object = Self.firstJSONObject(in: cleaned) else {
-            return ModelTurn(texts: [cleaned], calls: [], ending: .done)
-        }
+        guard let object = Self.firstJSONObject(in: cleaned) else { return nil }
 
-        if let call = object["tool"] as? String {
-            let arguments = object["args"] as? [String: Any] ?? [:]
+        if let call = (object["tool"] as? String) ?? (object["name"] as? String) ?? (object["action"] as? String) {
+            let arguments = (object["args"] as? [String: Any])
+                ?? (object["arguments"] as? [String: Any])
+                ?? (object["input"] as? [String: Any])
+                ?? [:]
             let json = (try? JSONSerialization.data(withJSONObject: arguments))
                 .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
             return ModelTurn(
@@ -187,12 +227,11 @@ final class LocalModelClient: ModelClient {
                 ending: .tools)
         }
 
-        if let answer = object["answer"] as? String {
+        if let answer = (object["answer"] as? String) ?? (object["text"] as? String) {
             return ModelTurn(texts: [answer], calls: [], ending: .done)
         }
 
-        // A bare object with neither key: show it rather than swallowing the turn.
-        return ModelTurn(texts: [cleaned], calls: [], ending: .done)
+        return nil
     }
 
     /// The first balanced `{...}` in the text, ignoring braces inside strings.

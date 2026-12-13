@@ -102,22 +102,27 @@ final class LocalChatModel {
 
     /// Trims a transcript so the next turn fits the context we allow.
     ///
-    /// Keeps: the instructions, the owner's original ask, the last `look` result verbatim,
-    /// and the most recent turns. Drops: older, larger tool results first. Screen element
-    /// trees are the only things here that grow without bound.
+    /// Keeps: the owner's original ask, the last `look` result verbatim, and the most recent
+    /// turns. Drops: older, larger tool results first. Screen element trees are the only things
+    /// here that grow without bound, and losing the original ask would lose the task.
     static func trimmed(_ turns: [LocalTurn], context: Int) -> [LocalTurn] {
-        // Rough token estimate: 4 characters per token, plus 1 token per element line.
-        func cost(_ turn: LocalTurn) -> Int { turn.estimatedTokens }
+        guard !turns.isEmpty else { return [] }
+        let firstOwner = turns.firstIndex { turn in
+            if case .owner = turn { return true }
+            return false
+        }
         var budget = context - 1_024          // leave room for the reply
-        var kept: [LocalTurn] = []
-        for turn in turns.reversed() {
-            let c = cost(turn)
-            if c > budget, !turn.isLastLook { continue }
-            budget -= c
-            kept.append(turn)
+        var keptReversed: [LocalTurn] = []
+        for (index, turn) in turns.enumerated().reversed() {
+            if index == firstOwner { continue }   // always kept, added below
+            let cost = turn.estimatedTokens
+            if cost > budget, !turn.isLastLook { continue }
+            budget -= cost
+            keptReversed.append(turn)
             if budget <= 0 { break }
         }
-        return kept.reversed()
+        if let firstOwner { keptReversed.append(turns[firstOwner]) }
+        return keptReversed.reversed()
     }
 }
 
