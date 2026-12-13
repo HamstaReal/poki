@@ -179,7 +179,8 @@ final class LocalModelClient: ModelClient {
         // A fresh session per conversation, no MLX-side tools: the envelope is the protocol.
         // The instructions live in the session, not in every prompt, so the KV cache prefix
         // stays stable across steps.
-        let made = ChatSession(container, instructions: instructions)
+        let made = ChatSession(container, instructions: instructions,
+                               additionalContext: ["enable_thinking": false])
         session = made
         return made
     }
