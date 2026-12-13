@@ -7,10 +7,10 @@ import os
 ///
 /// Deliberately separate from `BacktapeModel`: that one is small and fast because it runs on
 /// every skill decision; this one is as large as the phone allows because it plans and drives
-/// the whole task. Both use the same `MLXLLM` engine already linked into the app.
-///
-/// Scaffold: the MLX calls below match `mlx-swift-lm` 3.32.x (`LLMModelFactory`,
-/// `ModelConfiguration`, `ChatSession`). Confirm against the pinned revision before building.
+/// the whole task. Both use the same `MLXLLM` engine already linked into the app, and the same
+/// directory-based loading path (`loadContainer(from:using:)`) — `mlx-swift-lm` 3.32.3 has no
+/// `loadContainer(configuration:)`, and its Hugging Face downloader is not a product of that
+/// package, so the snapshot is fetched here first.
 @MainActor
 final class LocalChatModel {
     static let shared = LocalChatModel()
@@ -53,13 +53,19 @@ final class LocalChatModel {
         Double(os_proc_available_memory()) / 1_073_741_824.0
     }
 
+    /// Downloaded snapshots live outside the app's Documents: they are build input, not user work.
+    static var modelsDirectory: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        return base.appendingPathComponent("LocalModels", isDirectory: true)
+    }
+
     func select(_ choice: Choice) {
         guard choice != self.choice else { return }
         unload()
         self.choice = choice
     }
 
-    /// Loads the weights if they are cached, downloading on first use.
+    /// Loads the model, downloading the snapshot on first use.
     func load() async throws {
         guard container == nil, !loading else { return }
 
@@ -72,11 +78,9 @@ final class LocalChatModel {
         loading = true
         defer { loading = false }
         do {
-            let configuration = ModelConfiguration(id: choice.id)
-            // No progress closure: `loadContainer(configuration:)` has none, and passing one
-            // makes Swift resolve the call to `loadContainer(from:using:)` instead.
+            let folder = try await ensureDownloaded()
             container = try await LLMModelFactory.shared.loadContainer(
-                configuration: configuration)
+                from: folder, using: BacktapeTokenizerLoader())
             progress = 1
             problem = nil
             log.info("loaded \(self.choice.id, privacy: .public)")
@@ -96,6 +100,68 @@ final class LocalChatModel {
     func releaseIfIdle(keepAliveOn: Bool) {
         guard !keepAliveOn else { return }
         unload()
+    }
+
+    // MARK: Download
+
+    /// Returns a folder holding the snapshot, fetching it once.
+    private func ensureDownloaded() async throws -> URL {
+        let folder = Self.modelsDirectory.appendingPathComponent(choice.id, isDirectory: true)
+        let config = folder.appendingPathComponent("config.json")
+        if FileManager.default.fileExists(atPath: config.path) { return folder }
+
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let files = try await Self.snapshotFiles(choice.id)
+        guard files.contains(where: { $0.hasSuffix(".safetensors") }) else {
+            throw LocalModelError.downloadFailed("The model repository has no weights.")
+        }
+
+        var done = 0
+        for path in files {
+            let destination = folder.appendingPathComponent(path)
+            try FileManager.default.createDirectory(
+                at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if !FileManager.default.fileExists(atPath: destination.path) {
+                try await Self.download(choice.id, path: path, to: destination)
+            }
+            done += 1
+            progress = Double(done) / Double(max(files.count, 1))
+        }
+        return folder
+    }
+
+    /// The repository's files that the engine and tokenizer need.
+    static func snapshotFiles(_ id: String) async throws -> [String] {
+        guard let url = URL(string: "https://huggingface.co/api/models/\(id)") else {
+            throw LocalModelError.downloadFailed("Bad model id \(id).")
+        }
+        let (data, response) = try await URLSession.shared.data(from: url)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+            throw LocalModelError.downloadFailed("Hugging Face did not list \(id).")
+        }
+        struct Repository: Decodable {
+            struct Sibling: Decodable { let rfilename: String }
+            let siblings: [Sibling]
+        }
+        let repository = try JSONDecoder().decode(Repository.self, from: data)
+        let wanted = [".safetensors", ".json", ".jinja", ".txt", ".model"]
+        return repository.siblings.map(\.rfilename).filter { name in
+            !name.hasPrefix(".") && wanted.contains { name.hasSuffix($0) }
+        }
+    }
+
+    static func download(_ id: String, path: String, to destination: URL) async throws {
+        var components = URLComponents(string: "https://huggingface.co/\(id)/resolve/main/\(path)")
+        components?.queryItems = [URLQueryItem(name: "download", value: "true")]
+        guard let url = components?.url else {
+            throw LocalModelError.downloadFailed("Bad file path \(path).")
+        }
+        let (temporary, response) = try await URLSession.shared.download(from: url)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+            throw LocalModelError.downloadFailed("Could not download \(path).")
+        }
+        try? FileManager.default.removeItem(at: destination)
+        try FileManager.default.moveItem(at: temporary, to: destination)
     }
 
     /// Trims a transcript so the next turn fits the context we allow.
@@ -126,6 +192,7 @@ final class LocalChatModel {
 
 enum LocalModelError: LocalizedError {
     case notEnoughMemory(need: Double, have: Double)
+    case downloadFailed(String)
 
     var errorDescription: String? {
         switch self {
@@ -133,6 +200,8 @@ enum LocalModelError: LocalizedError {
             String(
                 format: "This iPhone has %.1f GB free; the model needs about %.1f GB. Close other apps or pick a smaller model.",
                 have, need)
+        case .downloadFailed(let what):
+            "The model could not be downloaded: \(what)"
         }
     }
 }
