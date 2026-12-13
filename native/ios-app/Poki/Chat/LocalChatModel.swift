@@ -73,12 +73,10 @@ final class LocalChatModel {
         defer { loading = false }
         do {
             let configuration = ModelConfiguration(id: choice.id)
+            // No progress closure: `loadContainer(configuration:)` has none, and passing one
+            // makes Swift resolve the call to `loadContainer(from:using:)` instead.
             container = try await LLMModelFactory.shared.loadContainer(
-                configuration: configuration
-            ) { [weak self] update in
-                // MLX reports download progress as a fraction; surface it in Settings.
-                Task { @MainActor in self?.progress = update.fractionCompleted }
-            }
+                configuration: configuration)
             progress = 1
             problem = nil
             log.info("loaded \(self.choice.id, privacy: .public)")
