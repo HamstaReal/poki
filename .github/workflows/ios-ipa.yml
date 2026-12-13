@@ -18,7 +18,7 @@ permissions:
 jobs:
   app:
     # The Xcode 27 image: the iOS 27.1 SDK or later, which the iPhone Duo needs (build-ipa).
-    runs-on: xcode-27
+    runs-on: macos-latest
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
