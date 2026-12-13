@@ -827,7 +827,11 @@ final class ChatModel {
         let provider = ModelKeys.selectedProvider
         let key = ModelKeys.key(provider)
         let available = provider.signsIn ? ChatGPTAccount.signedIn : key != nil || provider == .custom && ModelKeys.hasUsableKey
-        guard provider.wired, available else {
+        // POKI_LOCAL_CHAT: a chosen local model needs no key and no account.
+        // Loading is lazy: the client loads (or downloads) on its first turn, so this
+        // must not wait for `ready`.
+        let localReady = LocalChatPick.current != nil
+        guard localReady || (provider.wired && available) else {
             add(.poki(provider.signsIn ? AppLocalization.text(LocalizedStringResource("Sign in to ChatGPT first. Open Settings, then Models."))
                                        : AppLocalization.text(LocalizedStringResource("Add a model key first. Open Settings, then Models."))))
             return nil
@@ -851,6 +855,23 @@ final class ChatModel {
         let images = lastImages
         let namedApps = chooseWorkspace && kind == .poki && app.canPlanSplitView
             ? AppIconStore.bundleIDs(namedIn: text) : []
+        // POKI_LOCAL_CHAT: the model runs in this process. No key, no request, no URLSession.
+        if let local = LocalChatPick.current {
+            let context = Harness.taskInstructions(for: taskRequest,
+                                                   asking: taskAsks,
+                                                   includeMemoryAttribution: !SkillStore.shared.notes.isEmpty,
+                                                   includeCountedScroll: countedScroll != nil,
+                                                   includeCountedScrollReply: kind == .poki && countedScroll != nil)
+            let localInstructions = [context.text, restoredContext, continuation].compactMap { $0 }.joined(separator: "\n\n")
+            if client?.signature != "local/\(local.id)" { client = LocalModelClient() }
+            if let client {
+                return PreparedSend(text: text, you: you, message: message, runSession: runSession,
+                                    provider: .custom, model: local.id,
+                                    continuation: continuation, countedScroll: countedScroll, isRetry: again,
+                                    inSplitView: inSplitView, asking: taskAsks, images: images, namedApps: namedApps,
+                                    engine: .direct(client, localInstructions, context.notes))
+            }
+        }
         if !inSplitView, namedApps.count < 2, Self.direct, provider == .anthropic || provider == .openai, let key {
             let context = Harness.taskInstructions(for: taskRequest,
                                                    asking: taskAsks,

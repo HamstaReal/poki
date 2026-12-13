@@ -40,8 +40,9 @@ enum ModelUse: String, CaseIterable, Identifiable, Hashable {
         }
     }
 
-    /// Local models only decide and write Senses' notes.
-    var local: Bool { self == .decision || self == .senses }
+    // POKI_LOCAL_CHAT: chat may run on this iPhone.
+    /// Local models decide, write Senses' notes, and (in this fork) run the chat.
+    var local: Bool { self == .decision || self == .senses || self == .chat }
     /// Senses never leaves the phone.
     var accounts: Bool { self != .senses }
 }
@@ -71,7 +72,7 @@ enum ProviderRef: Hashable, Identifiable {
     /// The uses this provider can serve.
     var uses: [ModelUse] {
         switch self {
-        case .local: [.decision, .senses]
+        case .local: [.chat, .decision, .senses]
         // Custom providers cannot decide yet (AccountDecisions.canDecide), so Decisions is not offered.
         case .custom: [.chat, .voice]
         case .account(let provider):
@@ -351,6 +352,8 @@ enum ModelPicks {
     @MainActor static func current(_ use: ModelUse, storage: PokiStorage = .live) -> ModelPick {
         switch use {
         case .chat:
+            // POKI_LOCAL_CHAT: the picker shows the model on this iPhone when one is chosen.
+            if let local = LocalChatPick.current { return .local(local) }
             return ModelKeys.hasUsableKey(in: storage) ? .account(ModelKeys.selectedProvider(in: storage), ModelKeys.selectedModel(in: storage)) : .off
         case .voice:
             if ModelAccounts.chatGPTVoiceStatus(storage: storage) == .active {
@@ -377,6 +380,10 @@ enum ModelPicks {
         switch (use, pick) {
         case (.chat, .account(let provider, let id)):
             ModelKeys.choose(provider, model: id, in: storage)
+            return
+        case (.chat, .local(let model)):
+            // POKI_LOCAL_CHAT
+            LocalChatPick.set(model)
             return
         case (.voice, .voice(let account, let id)):
             ModelCatalog.setVoiceModelID(id, for: account, storage: storage)
