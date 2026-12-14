@@ -64,8 +64,16 @@ enum LocalChatPick {
             UserDefaults.standard.set(id, forKey: key)
             if let choice = LocalChatModel.Choice.all.first(where: { $0.id == id }) {
                 LocalChatModel.shared.select(choice)
+                // Selecting a model starts its download, so the first message can use it.
+                Task { try? await LocalChatModel.shared.load() }
             }
         }
+        ModelKeys.saved += 1
+    }
+
+    /// A hosted account was chosen for chat: stop the on-device default from taking over.
+    @MainActor static func disable() {
+        UserDefaults.standard.set("off", forKey: key)
         ModelKeys.saved += 1
     }
 }

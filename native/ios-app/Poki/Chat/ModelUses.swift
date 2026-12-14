@@ -115,7 +115,10 @@ enum LocalModel: Hashable, Identifiable {
     @MainActor var name: String {
         switch self {
         case .apple: AppLocalization.text(LocalizedStringResource("Apple Intelligence"))
-        case .downloaded(let choice): BacktapeModel.choices.first { $0.id == choice }?.name ?? choice
+        case .downloaded(let choice):
+            // The chat's catalog first: those ids are not Backtape's.
+            if let chat = LocalChatModel.Choice.all.first(where: { $0.id == choice }) { return chat.name }
+            return BacktapeModel.choices.first { $0.id == choice }?.name ?? choice
         }
     }
 
@@ -124,7 +127,10 @@ enum LocalModel: Hashable, Identifiable {
         switch self {
         case .apple: AppleIntelligence.status == .available
         case .downloaded(let choice):
-            BacktapeModel.supported && BacktapeModel.shared.ready && BacktapeModel.shared.choice.id == choice
+            if LocalChatModel.Choice.all.contains(where: { $0.id == choice }) {
+                return LocalChatModel.isDownloaded(choice)
+            }
+            return BacktapeModel.supported && BacktapeModel.shared.ready && BacktapeModel.shared.choice.id == choice
         }
     }
 }
@@ -184,7 +190,14 @@ enum LocalModels {
     }
 
     @MainActor static func available(for use: ModelUse) -> [LocalModel] {
-        onPhone.filter { isOffered($0, for: use) }
+        // The chat's local models download on demand, so its picker lists the whole catalog
+        // rather than only what is already on the phone. Decisions and Senses stay on-device.
+        if use == .chat {
+            return LocalChatModel.Choice.all
+                .map { LocalModel.downloaded($0.id) }
+                .filter { isOffered($0, for: use) }
+        }
+        return onPhone.filter { isOffered($0, for: use) }
     }
 
     /// The model offered first where the iPhone has no Apple Intelligence: the smaller one.
@@ -379,6 +392,8 @@ enum ModelPicks {
     @MainActor static func pick(_ pick: ModelPick, for use: ModelUse, storage: PokiStorage = .live) {
         switch (use, pick) {
         case (.chat, .account(let provider, let id)):
+            // Choosing a hosted model turns the on-device default off, or it would keep winning.
+            LocalChatPick.disable()
             ModelKeys.choose(provider, model: id, in: storage)
             return
         case (.chat, .local(let model)):
@@ -571,7 +586,7 @@ struct ModelTickList: View {
     private var rows: [Row] {
         switch (provider, use) {
         case (.local, _):
-            return LocalModels.onPhone.map { Row(id: $0.id, name: $0.name, fast: false, on: LocalModels.isOffered($0, for: use)) }
+            return LocalModels.available(for: use).map { Row(id: $0.id, name: $0.name, fast: false, on: LocalModels.isOffered($0, for: use)) }
         case (.account(let p), .chat):
             let on = ModelCatalog.enabled(p)
             return ModelCatalog.all(p).map { Row(id: $0.id, name: $0.shortName, fast: ModelCatalog.fast($0.id), on: on.contains($0.id)) }

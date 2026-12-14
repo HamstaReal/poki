@@ -28,11 +28,14 @@ final class LocalChatModel {
         static let qwen3_4B = Choice(
             id: "mlx-community/Qwen3-4B-4bit",
             name: "Qwen3 4B", weightsGB: 2.3, context: 8_192, floorGB: 1.8)
+        static let qwen35_4B = Choice(
+            id: "mlx-community/Qwen3.5-4B-4bit",
+            name: "Qwen3.5 4B", weightsGB: 2.4, context: 8_192, floorGB: 1.8)
         static let probe = Choice(
             id: "mlx-community/Qwen2.5-1.5B-Instruct-4bit",
             name: "Qwen2.5 1.5B", weightsGB: 0.9, context: 4_096, floorGB: 1.0)
 
-        static let all: [Choice] = [.qwen3B, .qwen3_4B]
+        static let all: [Choice] = [.qwen3B, .qwen3_4B, .qwen35_4B]
     }
 
     private let log = Logger(subsystem: "nz.zheha.poki", category: "local-model")
@@ -57,6 +60,12 @@ final class LocalChatModel {
     static var modelsDirectory: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         return base.appendingPathComponent("LocalModels", isDirectory: true)
+    }
+
+    /// Whether this chat model's snapshot is already on disk, without loading it.
+    static func isDownloaded(_ id: String) -> Bool {
+        let config = modelsDirectory.appendingPathComponent(id).appendingPathComponent("config.json")
+        return FileManager.default.fileExists(atPath: config.path)
     }
 
     func select(_ choice: Choice) {
